@@ -32,6 +32,8 @@ Python dependencies:
 
 Configuration consists of assignments (comments are allowed):
     source_filename, file_extension, file_prefix, output_directory, exports.
+    Optional ignore_geometry_validity (False): permit non-null shapes for which
+    shape.isValid() is False. Recompute errors and export failures still fail.
     Optional screenshots dictionary: output_directory (default "images"),
     width (1600), height (1200), background ("#404040"), screenshot (True).
     screenshots.screenshot sets the default group enablement in --screenshot
@@ -282,8 +284,12 @@ def read_config(path, screenshot=False, overwrite=True):
         require(key not in config, f"Duplicate config key: {key}")
         config[key] = config_value(node.value, config)
     keys = {"source_filename", "file_extension", "file_prefix", "output_directory", "exports"}
-    require(keys <= set(config) and not set(config) - keys - {"screenshots"},
-            f"Config requires {sorted(keys)}; optional key: screenshots")
+    optional = {"screenshots", "ignore_geometry_validity"}
+    require(keys <= set(config) and not set(config) - keys - optional,
+            f"Config requires {sorted(keys)}; optional keys: {sorted(optional)}")
+    config["ignore_geometry_validity"] = config.get("ignore_geometry_validity", False)
+    require(type(config["ignore_geometry_validity"]) is bool,
+            "ignore_geometry_validity must be True or False")
     for key in keys - {"exports"}:
         require(isinstance(config[key], str), f"{key} must be a string")
     require(bool(config["source_filename"]), "source_filename must not be empty")
@@ -336,9 +342,18 @@ def read_config(path, screenshot=False, overwrite=True):
     return config, source, output, variants
 
 
+def import_freecad_module(name):
+    # FreeCAD clears module imports from __main__ while initializing.
+    previous = globals().copy()
+    try:
+        return importlib.import_module(name)
+    finally:
+        globals().update(previous)
+
+
 def load_freecad():
     try:
-        return importlib.import_module("FreeCAD")
+        return import_freecad_module("FreeCAD")
     except ModuleNotFoundError as error:
         if error.name != "FreeCAD":
             raise
@@ -347,7 +362,7 @@ def load_freecad():
         if Path(directory).is_dir():
             sys.path.append(directory)
     try:
-        return importlib.import_module("FreeCAD")
+        return import_freecad_module("FreeCAD")
     except ImportError as error:
         raise RuntimeError("Cannot load FreeCAD. See the script header for Python dependencies and PYTHONPATH.") from error
 
@@ -387,6 +402,7 @@ def screenshot_session():
     keys = ("XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME",
             "QT_QPA_PLATFORM", "LIBGL_ALWAYS_SOFTWARE")
     previous = {key: os.environ.get(key) for key in keys}
+    stdout, stderr = sys.stdout, sys.stderr
     with tempfile.TemporaryDirectory(prefix="freecad-screenshot-profile-") as profile:
         gui = None
         try:
@@ -399,12 +415,14 @@ def screenshot_session():
             # Its timer can otherwise fire while a failed worker tears down.
             app.ParamGet("User parameter:BaseApp/Preferences/General").SetString("AutoloadModule", "PartWorkbench")
             app.ParamGet("User parameter:BaseApp/Preferences/Mod/Start").SetBool("ShowOnStartup", False)
-            gui = importlib.import_module("FreeCADGui")
+            gui = import_freecad_module("FreeCADGui")
             gui.showMainWindow()
             gui.getMainWindow().setWindowTitle("FreeCAD screenshot worker")
             gui.getMainWindow().resize(1600, 1200)
+            sys.stdout, sys.stderr = stdout, stderr
             yield gui
         finally:
+            sys.stdout, sys.stderr = stdout, stderr
             if gui is not None:
                 from PySide6 import QtCore, QtWidgets
                 gui.getMainWindow().close()
@@ -447,7 +465,7 @@ def save_screenshot(app, gui, obj, path, settings):
         gui.updateGui()
 
 
-def validate_shape(obj):
+def validate_shape(obj, ignore_geometry_validity=False):
     identity = f"Object {obj.Label!r} (internal name: {obj.Name})"
     require(hasattr(obj, "Shape"), f"{identity} has no Shape property")
     shape = obj.Shape
@@ -455,10 +473,15 @@ def validate_shape(obj):
     if not shape.isValid():
         tip = getattr(obj, "Tip", None)
         detail = f"; tip: {tip.Label!r} ({tip.Name})" if tip is not None else ""
-        raise ValueError(
+        message = (
             f"{identity} has invalid geometry (shape.isValid() is False); "
             f"{len(shape.Solids)} solids, {len(shape.Shells)} shells, "
             f"{len(shape.Faces)} faces; status: {obj.getStatusString()}{detail}")
+        if ignore_geometry_validity:
+            print(f"Warning: {message}; continuing because ignore_geometry_validity=True",
+                  file=sys.stderr, flush=True)
+        else:
+            raise ValueError(message)
 
 
 def failed_count(count):
@@ -502,7 +525,7 @@ def run(config_path, screenshot=False, overwrite=True, prepared=None):
     session = screenshot_session() if screenshot else nullcontext(None)
     with session as gui, tempfile.TemporaryDirectory(prefix=".freecad-export-", dir=output) as staging, ExitStack() as extra_staging:
         app = load_freecad()
-        importlib.import_module("Part")
+        import_freecad_module("Part")
         failures = []
         succeeded = 0
         for index, variant in enumerate(variants, 1):
@@ -539,7 +562,7 @@ def run(config_path, screenshot=False, overwrite=True, prepared=None):
                 require(not invalid, f"Recompute failed for: {invalid}")
                 for object_index, (label, obj, name) in enumerate(zip(labels, objects, variant["filenames"])):
                     stage = f"validating shape of {label!r}"
-                    validate_shape(obj)
+                    validate_shape(obj, config["ignore_geometry_validity"])
                     if cad_output is not None:
                         cad_name = variant["cad_filenames"][object_index]
                         stage = f"exporting CAD: {cad_name}"
@@ -771,4 +794,15 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    # FreeCAD mutates __main__ during initialization; run the CLI in its own module.
+    spec = importlib.util.spec_from_file_location("_freecad_export_cli", __file__)
+    cli = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cli)
+    status = cli.main()
+    if "--worker" in sys.argv[1:]:
+        # FreeCADGui can segfault while Python tears down its workbench objects.
+        # The worker has already closed documents and published or rejected files.
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(status)
+    sys.exit(status)
