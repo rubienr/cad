@@ -24,7 +24,7 @@ exports = [
                 },
             },
         },
-        "objects": ["spinner-basic", "spinner-01", "spinner-02", "spinner-03"],
+        "objects": ["spinner-basic", "spinner-01", "spinner-02", "spinner-03", "cap"],
         "groups": [
             {
                 # Effective matrix variables are appended automatically.

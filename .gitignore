@@ -1,3 +1,5 @@
 **/*.FCStd1
 **/*.FCBak
 **/*.FCStd.*
+__pycache__
+**/exports
